@@ -1,0 +1,1292 @@
+--[[
+    CAMHUB  •  ล็อคหัว + ESP มองเห็น + วิ่งเร็ว   (compact UI)
+    RightCtrl = show/hide   |   Hold RMB = lock   |   V = สลับล็อคหัว/คอ/ตัว
+    ปุ่มแคปซูลนาฬิกาบนสุดกลางจอ = เปิด/ปิดเมนู (ฟังก์ชันทั้งหมดอยู่ในเมนู)
+    ฝั่ง client อย่างเดียว: หมุนกล้อง / วาด ESP / ปรับความเร็วตัวเอง  (ไม่ยิง remote ไม่ยุ่ง anti-cheat)
+]]
+
+local env = (getgenv and getgenv()) or _G
+if env.__CAMHUB then
+	pcall(env.__CAMHUB)
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local LP = Players.LocalPlayer
+
+------------------------------------------------------------------ settings
+local S = {
+	-- aim
+	Aim = false, HoldKey = true, TeamCheck = true, WallCheck = true, AimNPC = false,
+	ShowFOV = true, FOV = 140, Speed = 35, Part = "Head", FreeLook = true, FireLock = false,
+	-- esp
+	ESP = false, Boxes = true, Chams = true, Names = true, Health = true, Distance = true,
+	ShowTeam = false, MaxDist = 1500, Tracers = true, TracerFrom = "Bottom",
+	NPC = false, NPCDist = 500, Boss = false, BossHP = 2000,
+	-- move
+	Run = false, RunMode = "WalkSpeed", RunSpeed = 32,
+	-- loot
+	FastPickup = false, AutoPickup = false, PickRange = 12,
+}
+-- มือถือไม่มีคลิกขวา: ตั้งให้ล็อคตลอดเมื่อเปิดสวิตช์ (ปิด/เปิดได้ในเมนู)
+if UIS.TouchEnabled and not UIS.KeyboardEnabled then
+	S.HoldKey = false
+end
+
+-- ธีมสี: เปลี่ยนชื่อที่ THEME ได้ ("Ocean" / "Rose" / "Mint" / "Violet")
+local THEME = "Ocean"
+local THEMES = {
+	Ocean = {
+		Window = Color3.fromRGB(9, 15, 24), Surface = Color3.fromRGB(17, 27, 40), Hover = Color3.fromRGB(25, 42, 61),
+		Primary = Color3.fromRGB(14, 165, 233), Accent = Color3.fromRGB(45, 212, 191),
+		Text = Color3.fromRGB(240, 249, 255), Sub = Color3.fromRGB(148, 178, 200), Off = Color3.fromRGB(44, 62, 82),
+		Border = Color3.fromRGB(40, 68, 94),
+	},
+	Rose = {
+		Window = Color3.fromRGB(20, 11, 17), Surface = Color3.fromRGB(32, 19, 29), Hover = Color3.fromRGB(48, 28, 44),
+		Primary = Color3.fromRGB(244, 63, 94), Accent = Color3.fromRGB(251, 146, 60),
+		Text = Color3.fromRGB(255, 241, 245), Sub = Color3.fromRGB(205, 163, 178), Off = Color3.fromRGB(72, 44, 60),
+		Border = Color3.fromRGB(88, 48, 70),
+	},
+	Mint = {
+		Window = Color3.fromRGB(8, 19, 15), Surface = Color3.fromRGB(15, 32, 25), Hover = Color3.fromRGB(23, 48, 38),
+		Primary = Color3.fromRGB(16, 185, 129), Accent = Color3.fromRGB(163, 230, 53),
+		Text = Color3.fromRGB(240, 253, 244), Sub = Color3.fromRGB(150, 192, 172), Off = Color3.fromRGB(40, 66, 56),
+		Border = Color3.fromRGB(36, 74, 58),
+	},
+	Violet = {
+		Window = Color3.fromRGB(17, 17, 26), Surface = Color3.fromRGB(27, 27, 40), Hover = Color3.fromRGB(38, 37, 58),
+		Primary = Color3.fromRGB(150, 104, 255), Accent = Color3.fromRGB(255, 128, 190),
+		Text = Color3.fromRGB(246, 244, 255), Sub = Color3.fromRGB(172, 169, 196), Off = Color3.fromRGB(62, 60, 90),
+		Border = Color3.fromRGB(56, 53, 82),
+	},
+}
+local C = THEMES[THEME] or THEMES.Ocean
+local ENEMY, ALLY = Color3.fromRGB(255, 95, 125), Color3.fromRGB(82, 211, 150)
+local ZOMBIE, BOSS = Color3.fromRGB(255, 150, 60), Color3.fromRGB(255, 205, 60)
+
+local conns = {}
+local function bind(signal, fn)
+	local c = signal:Connect(fn)
+	conns[#conns + 1] = c
+	return c
+end
+
+------------------------------------------------------------------ helpers
+local function new(class, props)
+	local o = Instance.new(class)
+	local parent = props.Parent
+	props.Parent = nil
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+local function corner(o, r)
+	return new("UICorner", { CornerRadius = UDim.new(0, r), Parent = o })
+end
+local function stroke(o, color, th, tr)
+	return new("UIStroke", { Color = color, Thickness = th, Transparency = tr, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = o })
+end
+local function tween(o, t, props)
+	pcall(function()
+		TweenService:Create(o, TweenInfo.new(t, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+	end)
+end
+
+local function guiParent()
+	local ok, h = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and h then
+		return h
+	end
+	local ok2, cg = pcall(function()
+		return game:GetService("CoreGui")
+	end)
+	if ok2 and cg then
+		local t = Instance.new("Folder")
+		local ok3 = pcall(function()
+			t.Parent = cg
+		end)
+		t:Destroy()
+		if ok3 then
+			return cg
+		end
+	end
+	return LP:WaitForChild("PlayerGui")
+end
+
+local root = guiParent()
+local gui = new("ScreenGui", {
+	Name = "CAMHUB_UI", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 9999,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = root,
+})
+local espFolder = new("Folder", { Name = "CAMHUB_ESP", Parent = root })
+
+------------------------------------------------------------------ game logic helpers
+local function getChar(p)
+	local ch = p.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health > 0 then
+		return ch, hum
+	end
+end
+local function sameTeam(p)
+	return LP.Team ~= nil and p.Team == LP.Team
+end
+local function isEnemy(p)
+	if p == LP then
+		return false
+	end
+	if not S.TeamCheck then
+		return true
+	end
+	return not sameTeam(p)
+end
+local function getPart(ch)
+	local n = S.Part
+	local p
+	if n == "Head" or n == "Neck" then
+		p = ch:FindFirstChild("Head")
+	else
+		p = ch:FindFirstChild("UpperTorso") or ch:FindFirstChild("Torso")
+	end
+	return p or ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart or ch:FindFirstChildWhichIsA("BasePart")
+end
+
+-- จุดที่เล็ง: คอ = ต่ำกว่ากลางหัวลงมาประมาณครึ่งหัว
+local function aimPos(part)
+	if S.Part == "Neck" and part.Name == "Head" then
+		return part.Position - Vector3.new(0, part.Size.Y * 0.55, 0)
+	end
+	return part.Position
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = false
+local function visible(part, ch)
+	if not S.WallCheck then
+		return true
+	end
+	local cam = Workspace.CurrentCamera
+	local ignore = { cam }
+	if LP.Character then
+		ignore[#ignore + 1] = LP.Character
+	end
+	local origin = cam.CFrame.Position
+	local goal = aimPos(part)
+	for _ = 1, 8 do
+		rayParams.FilterDescendantsInstances = ignore
+		local res = Workspace:Raycast(origin, goal - origin, rayParams)
+		if not res then
+			return true
+		end
+		local inst = res.Instance
+		if inst:IsDescendantOf(ch) then
+			return true
+		end
+		-- ข้ามเฉพาะของที่มองไม่เห็น (ฮิตบ็อกซ์ล่องหน) นอกนั้นถือว่าเป็นกำแพงบัง
+		if inst ~= Workspace.Terrain and inst.Transparency >= 0.9 then
+			ignore[#ignore + 1] = inst
+		else
+			return false
+		end
+	end
+	return false
+end
+
+local function aimPoint()
+	local cam = Workspace.CurrentCamera
+	-- เมาส์ถูกล็อค (LockCenter / LockCurrentPosition ตอนกดคลิกขวาหมุนกล้อง) = จุดเล็งคือกลางจอ ไม่ใช่ตำแหน่งเมาส์
+	if (UIS.TouchEnabled and not UIS.KeyboardEnabled) or UIS.MouseBehavior ~= Enum.MouseBehavior.Default then
+		return cam.ViewportSize / 2
+	end
+	return UIS:GetMouseLocation()
+end
+
+------------------------------------------------------------------ ProximityPrompt tracking (เก็บของไว)
+local prompts = setmetatable({}, { __mode = "k" }) -- prompt -> HoldDuration เดิม
+local lastFire = setmetatable({}, { __mode = "k" })
+local LOOT_WORDS = { "pick", "take", "loot", "collect", "search", "grab", "open", "เก็บ" }
+
+local function trackPrompt(pp)
+	if prompts[pp] == nil then
+		prompts[pp] = pp.HoldDuration
+	end
+end
+
+------------------------------------------------------------------ NPC (ซอมบี้ / บอส) tracking
+local npcs = {} -- model -> { hum = Humanoid, e = esp entry }
+
+local function addNPC(hum)
+	local model = hum.Parent
+	if not model or not model:IsA("Model") or npcs[model] then
+		return
+	end
+	if model == LP.Character or Players:GetPlayerFromCharacter(model) then
+		return
+	end
+	npcs[model] = { hum = hum }
+end
+task.spawn(function()
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if d:IsA("Humanoid") then
+			addNPC(d)
+		elseif d:IsA("ProximityPrompt") then
+			trackPrompt(d)
+		end
+	end
+end)
+bind(Workspace.DescendantAdded, function(d)
+	if d:IsA("Humanoid") then
+		task.defer(addNPC, d)
+	elseif d:IsA("ProximityPrompt") then
+		trackPrompt(d)
+	end
+end)
+
+local function isRealNPC(model)
+	return model ~= LP.Character and Players:GetPlayerFromCharacter(model) == nil
+end
+
+local BOSS_WORDS = { "boss", "super", "tank", "brute", "giant", "mutant", "juggernaut", "titan", "behemoth", "elite", "abomination", "colossus" }
+local function isBoss(model, hum)
+	if model:GetAttribute("Boss") or model:GetAttribute("IsBoss") then
+		return true
+	end
+	local n = model.Name:lower()
+	for _, w in ipairs(BOSS_WORDS) do
+		if n:find(w, 1, true) then
+			return true
+		end
+	end
+	return hum.MaxHealth >= S.BossHP
+end
+
+------------------------------------------------------------------ AIM
+local holding = false
+local firing = false -- กดยิง (คลิกซ้าย) อยู่
+local lockedChar = nil
+local statusLabel, lastDbg = nil, nil
+local function setStatus(t)
+	if statusLabel and statusLabel.Text ~= t then
+		statusLabel.Text = t
+	end
+end
+local lostAt = nil -- เวลาที่เป้าหายจากสายตา (กันล็อคหลุดทันทีตอนวูบเดียว)
+
+local function consider(ch, st)
+	local part = getPart(ch)
+	if not part then
+		return
+	end
+	local g = st.dbg
+	g.seen = g.seen + 1
+	local v, on = st.cam:WorldToViewportPoint(aimPos(part))
+	if not on then
+		g.off = g.off + 1
+		return
+	end
+	local d = (Vector2.new(v.X, v.Y) - st.center).Magnitude
+	if d > S.FOV then
+		g.out = g.out + 1
+		return
+	end
+	if not visible(part, ch) then
+		g.wall = g.wall + 1
+		return
+	end
+	if not st.d or d < st.d then
+		st.ch, st.part, st.d = ch, part, d
+	end
+end
+
+local function pickTarget()
+	local st = { cam = Workspace.CurrentCamera, center = aimPoint(), dbg = { seen = 0, off = 0, out = 0, wall = 0, team = 0 } }
+	lastDbg = st.dbg
+	for _, p in ipairs(Players:GetPlayers()) do
+		if isEnemy(p) then
+			local ch = getChar(p)
+			if ch then
+				consider(ch, st)
+			end
+		elseif p ~= LP and getChar(p) then
+			st.dbg.team = st.dbg.team + 1
+		end
+	end
+	if S.AimNPC then
+		for model, n in pairs(npcs) do
+			if n.hum.Health > 0 and model:IsDescendantOf(Workspace) and isRealNPC(model) then
+				consider(model, st)
+			end
+		end
+	end
+	return st.ch, st.part
+end
+
+local function targetValid(ch)
+	local hum = ch:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 or not ch:IsDescendantOf(Workspace) then
+		return false
+	end
+	local p = Players:GetPlayerFromCharacter(ch)
+	if p then
+		return isEnemy(p)
+	end
+	return S.AimNPC and ch ~= LP.Character
+end
+
+local fovRing = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1,
+	Size = UDim2.fromOffset(S.FOV * 2, S.FOV * 2), Visible = false, Parent = gui,
+})
+corner(fovRing, 9999)
+stroke(fovRing, C.Primary, 1.2, 0.35)
+
+-- ตรวจว่าผู้เล่นกำลังหมุนจอเองอยู่ไหม (เมาส์/นิ้วลากจอ) เพื่อลดแรงดูดให้หันจอได้ปกติ
+local lastTurn = 0
+local smoothPos, smoothFor = nil, nil -- จุดเล็งที่กรองแล้ว (กันกล้องสั่นตามอนิเมชั่นหัว)
+bind(UIS.InputChanged, function(input, gp)
+	if gp then
+		return
+	end
+	local t = input.UserInputType
+	if (t == Enum.UserInputType.MouseMovement or t == Enum.UserInputType.Touch) and input.Delta.Magnitude > 1.5 then
+		lastTurn = tick()
+	elseif input.KeyCode == Enum.KeyCode.Thumbstick2 and input.Position.Magnitude > 0.15 then
+		lastTurn = tick()
+	end
+end)
+
+RunService:BindToRenderStep("CamAimLock", Enum.RenderPriority.Camera.Value + 1, function()
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		return
+	end
+	fovRing.Visible = S.Aim and S.ShowFOV
+	if fovRing.Visible then
+		local p = aimPoint()
+		fovRing.Position = UDim2.fromOffset(p.X, p.Y)
+		fovRing.Size = UDim2.fromOffset(S.FOV * 2, S.FOV * 2)
+	end
+
+	-- โหมด "กดยิงถึงล็อค": ล็อคเฉพาะตอนกดยิง / โหมดปกติ: ตามสวิตช์กดค้างคลิกขวา
+	local trigger
+	if S.FireLock then
+		trigger = firing or holding
+	else
+		trigger = (not S.HoldKey) or holding
+	end
+	if not (S.Aim and trigger) then
+		lockedChar, lostAt = nil, nil
+		setStatus(not S.Aim and "สถานะ: ยังไม่ได้เปิด 'เปิดล็อคเป้า'" or (S.FireLock and "สถานะ: รอ กดยิง (คลิกซ้าย)" or "สถานะ: รอ กดค้างคลิกขวา (หรือปิดสวิตช์กดค้างเพื่อล็อคตลอด)"))
+		return
+	end
+
+	local part
+	if lockedChar then
+		local p = targetValid(lockedChar) and getPart(lockedChar)
+		if not p then
+			lockedChar, lostAt = nil, nil
+		elseif visible(p, lockedChar) then
+			part, lostAt = p, nil
+		else
+			lostAt = lostAt or tick()
+			if tick() - lostAt > 0.12 then
+				lockedChar, lostAt = nil, nil
+			end
+		end
+	end
+	if not lockedChar then
+		lockedChar, part = pickTarget()
+	end
+	if part then
+		local target = aimPos(part)
+		if smoothFor ~= lockedChar or not smoothPos then
+			smoothFor, smoothPos = lockedChar, target
+		else
+			smoothPos = smoothPos:Lerp(target, 0.6)
+		end
+		local camPos = cam.CFrame.Position
+		local release = false
+		if S.FreeLook and tick() - lastTurn < 0.5 then
+			-- ผู้เล่นหมุนจอเองจนเป้าหลุดวง FOV = ปล่อยล็อค ไม่ลากกลับ
+			-- วัดจากทั้งจุดเมาส์และกลางจอ (ล็อคจะพาเป้าเข้ากลางจอ ถ้าวัดแค่เมาส์จะปล่อยผิด/กล้องสั่น)
+			local v, on = cam:WorldToViewportPoint(smoothPos)
+			local p2 = Vector2.new(v.X, v.Y)
+			local dist = math.min((p2 - aimPoint()).Magnitude, (p2 - cam.ViewportSize / 2).Magnitude)
+			if not on or dist > S.FOV * 1.3 then
+				release = true
+			end
+		end
+		if release then
+			lockedChar, lostAt, smoothFor = nil, nil, nil
+		elseif (smoothPos - camPos).Magnitude > 0.75 then -- ใกล้เกินไปจะทำให้กล้องพลิก
+			local k = math.clamp(S.Speed / 100, 0.02, 1)
+			if S.FreeLook then
+				-- ตอนผู้เล่นหมุนจอเอง ปล่อยกล้องเต็มที่ (ไม่ดูด) แล้วค่อยๆ คืนแรงดูด
+				k = k * math.clamp((tick() - lastTurn - 0.25) / 0.2, 0, 1)
+			end
+			if k > 0 then
+				cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(camPos, smoothPos), k)
+			end
+		end
+		if lockedChar then
+			setStatus("สถานะ: กำลังล็อค " .. lockedChar.Name)
+		else
+			setStatus("สถานะ: ปล่อยล็อค (กำลังหมุนจอ)")
+		end
+	elseif lockedChar then
+		setStatus("สถานะ: เป้าถูกบัง รอสักครู่...")
+	else
+		local g = lastDbg
+		if g then
+			local extra = S.AimNPC and "" or "  (ซอมบี้/NPC ปิดอยู่)"
+			setStatus(("สถานะ: ไม่เจอเป้า | เจอ %d, นอกจอ %d, นอกวง FOV %d, กำแพงบัง %d, ทีมเดียวกัน %d%s")
+				:format(g.seen, g.off, g.out, g.wall, g.team, extra))
+		end
+	end
+end)
+
+------------------------------------------------------------------ ESP
+local esp = {}
+local function makeESP()
+	local hl = new("Highlight", {
+		FillTransparency = 0.65, OutlineTransparency = 0.1, OutlineColor = Color3.new(1, 1, 1),
+		DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, Enabled = false, Parent = espFolder,
+	})
+	local box = new("BillboardGui", {
+		AlwaysOnTop = true, Size = UDim2.fromScale(4, 5.6), LightInfluence = 0,
+		ResetOnSpawn = false, Enabled = false, Parent = espFolder,
+	})
+	local boxFrame = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = box })
+	local boxStroke = new("UIStroke", { Thickness = 1.4, Color = ENEMY, Parent = boxFrame })
+
+	local info = new("BillboardGui", {
+		AlwaysOnTop = true, Size = UDim2.fromOffset(150, 36), StudsOffset = Vector3.new(0, 2.6, 0),
+		LightInfluence = 0, ResetOnSpawn = false, Enabled = false, Parent = espFolder,
+	})
+	local nameL = new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Font = Enum.Font.GothamBold,
+		TextSize = 12, TextStrokeTransparency = 0.4, TextColor3 = C.Text, Text = "", Parent = info,
+	})
+	local barBg = new("Frame", {
+		Position = UDim2.new(0.15, 0, 0, 17), Size = UDim2.new(0.7, 0, 0, 4), BorderSizePixel = 0,
+		BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.35, Parent = info,
+	})
+	local bar = new("Frame", {
+		Size = UDim2.fromScale(1, 1), BorderSizePixel = 0, BackgroundColor3 = ALLY, Parent = barBg,
+	})
+	local distL = new("TextLabel", {
+		Position = UDim2.new(0, 0, 0, 23), Size = UDim2.new(1, 0, 0, 12), BackgroundTransparency = 1,
+		Font = Enum.Font.Gotham, TextSize = 10, TextStrokeTransparency = 0.5, TextColor3 = C.Sub, Text = "", Parent = info,
+	})
+	local line = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), BorderSizePixel = 0, BackgroundColor3 = ENEMY,
+		Size = UDim2.fromOffset(0, 1.5), ZIndex = 0, Visible = false, Parent = gui,
+	})
+	return { line = line, hl = hl, box = box, stroke = boxStroke, info = info, name = nameL, barBg = barBg, bar = bar, dist = distL }
+end
+local function destroyESP(e)
+	e.hl:Destroy()
+	e.box:Destroy()
+	e.info:Destroy()
+	e.line:Destroy()
+end
+local function hideESP(e)
+	e.hl.Enabled = false
+	e.box.Enabled = false
+	e.info.Enabled = false
+	e.line.Visible = false
+end
+bind(Players.PlayerRemoving, function(p)
+	if esp[p] then
+		destroyESP(esp[p])
+		esp[p] = nil
+	end
+end)
+
+local function drawESP(e, cam, ch, hum, hrp, col, dist, label, chams, tracer)
+	e.hl.Adornee = ch
+	e.hl.FillColor = col
+	e.hl.Enabled = chams
+	e.box.Adornee = hrp
+	e.box.Enabled = S.Boxes
+	e.stroke.Color = col
+	e.info.Adornee = ch:FindFirstChild("Head") or hrp
+	e.info.Enabled = S.Names or S.Health or S.Distance
+	e.name.Visible = S.Names
+	e.name.Text = label
+	e.name.TextColor3 = col
+	e.barBg.Visible = S.Health
+	local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+	e.bar.Size = UDim2.fromScale(frac, 1)
+	e.bar.BackgroundColor3 = Color3.fromRGB(255, 90, 90):Lerp(ALLY, frac)
+	e.dist.Visible = S.Distance
+	e.dist.Text = math.floor(dist) .. " m"
+
+	local v = cam:WorldToViewportPoint(hrp.Position)
+	if tracer and S.Tracers and v.Z > 0 then
+		local vs = cam.ViewportSize
+		local from
+		if S.TracerFrom == "Top" then
+			from = Vector2.new(vs.X / 2, 0)
+		elseif S.TracerFrom == "Center" then
+			from = vs / 2
+		else
+			from = Vector2.new(vs.X / 2, vs.Y)
+		end
+		local to = Vector2.new(v.X, v.Y)
+		local d = to - from
+		e.line.BackgroundColor3 = col
+		e.line.Size = UDim2.fromOffset(d.Magnitude, 1.5)
+		e.line.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
+		e.line.Rotation = math.deg(math.atan2(d.Y, d.X))
+		e.line.Visible = true
+	else
+		e.line.Visible = false
+	end
+end
+
+local function updateESP()
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		return
+	end
+	local camPos = cam.CFrame.Position
+
+	-- ผู้เล่น
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LP then
+			local e = esp[p]
+			local ch, hum = getChar(p)
+			local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			local ally = sameTeam(p)
+			local show, dist = false, 0
+			if S.ESP and hrp and (not ally or S.ShowTeam) then
+				dist = (hrp.Position - camPos).Magnitude
+				show = dist <= S.MaxDist
+			end
+			if show then
+				e = e or makeESP()
+				esp[p] = e
+				drawESP(e, cam, ch, hum, hrp, ally and ALLY or ENEMY, dist, p.DisplayName, S.Chams, true)
+			elseif e then
+				hideESP(e)
+			end
+		end
+	end
+
+	-- ซอมบี้ / บอส
+	for model, n in pairs(npcs) do
+		if not model:IsDescendantOf(Workspace) or not isRealNPC(model) then
+			if n.e then
+				destroyESP(n.e)
+			end
+			npcs[model] = nil
+		else
+			local hum = n.hum
+			local hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+			local show, boss, dist = false, false, 0
+			if (S.NPC or S.Boss) and hrp and hum.Health > 0 then
+				boss = isBoss(model, hum)
+				dist = (hrp.Position - camPos).Magnitude
+				if boss then
+					show = S.Boss and dist <= 5000
+				else
+					show = S.NPC and dist <= S.NPCDist
+				end
+			end
+			if show then
+				n.e = n.e or makeESP()
+				if boss then
+					drawESP(n.e, cam, model, hum, hrp, BOSS, dist, "[BOSS]  " .. model.Name, S.Chams, true)
+				else
+					drawESP(n.e, cam, model, hum, hrp, ZOMBIE, dist, model.Name, false, false)
+				end
+			elseif n.e then
+				hideESP(n.e)
+			end
+		end
+	end
+end
+bind(RunService.RenderStepped, updateESP)
+
+------------------------------------------------------------------ MOVE (วิ่งไว)
+local origWS = setmetatable({}, { __mode = "k" })
+bind(RunService.Heartbeat, function(dt)
+	local ch = LP.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not hum or not hrp then
+		return
+	end
+
+	local useWS = S.Run and S.RunMode == "WalkSpeed"
+	if useWS then
+		if origWS[hum] == nil then
+			origWS[hum] = hum.WalkSpeed
+		end
+		hum.WalkSpeed = S.RunSpeed
+	elseif origWS[hum] ~= nil then
+		hum.WalkSpeed = origWS[hum]
+		origWS[hum] = nil
+	end
+
+	if S.Run and S.RunMode == "CFrame" then
+		local md = hum.MoveDirection
+		local mcam = Workspace.CurrentCamera
+		if mcam and md.Magnitude < 0.05 and UIS.KeyboardEnabled and not UIS:GetFocusedTextBox() then
+			local cf = mcam.CFrame
+			local look = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+			local right = Vector3.new(cf.RightVector.X, 0, cf.RightVector.Z)
+			local dir = Vector3.new(0, 0, 0)
+			if UIS:IsKeyDown(Enum.KeyCode.W) then dir = dir + look end
+			if UIS:IsKeyDown(Enum.KeyCode.S) then dir = dir - look end
+			if UIS:IsKeyDown(Enum.KeyCode.D) then dir = dir + right end
+			if UIS:IsKeyDown(Enum.KeyCode.A) then dir = dir - right end
+			if dir.Magnitude > 0 then
+				md = dir.Unit
+			end
+		end
+		if md.Magnitude > 0.05 then
+			hrp.CFrame = hrp.CFrame + md.Unit * math.max(S.RunSpeed - 16, 0) * dt
+		end
+	end
+end)
+
+------------------------------------------------------------------ LOOT (เก็บของไว)
+local function promptPos(pp)
+	local par = pp.Parent
+	if par:IsA("BasePart") then
+		return par.Position
+	elseif par:IsA("Attachment") then
+		return par.WorldPosition
+	elseif par:IsA("Model") then
+		return par:GetPivot().Position
+	end
+end
+local function canLoot(pp)
+	local t = (pp.ActionText .. " " .. pp.ObjectText):lower()
+	for _, w in ipairs(LOOT_WORDS) do
+		if t:find(w, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local fastApplied = false
+local acc = 0
+bind(RunService.Heartbeat, function(dt)
+	acc = acc + dt
+	if acc < 0.12 then
+		return
+	end
+	acc = 0
+	local ch = LP.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	local restore = fastApplied and not S.FastPickup
+	for pp, orig in pairs(prompts) do
+		if not pp:IsDescendantOf(Workspace) then
+			prompts[pp] = nil
+		else
+			if S.FastPickup then
+				if pp.HoldDuration ~= 0 then
+					pp.HoldDuration = 0
+				end
+			elseif restore then
+				pp.HoldDuration = orig
+			end
+			if S.AutoPickup and hrp and fireproximityprompt and pp.Enabled then
+				local pos = promptPos(pp)
+				if pos and (pos - hrp.Position).Magnitude <= math.min(S.PickRange, pp.MaxActivationDistance) and canLoot(pp) then
+					local now = os.clock()
+					if now - (lastFire[pp] or 0) > 0.6 then
+						lastFire[pp] = now
+						pcall(fireproximityprompt, pp)
+					end
+				end
+			end
+		end
+	end
+	if S.FastPickup then
+		fastApplied = true
+	elseif restore then
+		fastApplied = false
+	end
+end)
+
+------------------------------------------------------------------ UI
+local WIN_W, WIN_H, HEAD_H = 296, 306, 36
+local WHITE = Color3.new(1, 1, 1)
+local BORDER = C.Border
+
+local win = new("Frame", {
+	Name = "Window", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(WIN_W, WIN_H), BackgroundColor3 = C.Window, BorderSizePixel = 0,
+	ClipsDescendants = true, Parent = gui,
+})
+corner(win, 14)
+local winScale = new("UIScale", { Scale = 1, Parent = win })
+local winStroke = stroke(win, WHITE, 1.2, 0.3)
+new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Accent), Rotation = 60, Parent = winStroke })
+local bg = new("Frame", {
+	Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BackgroundTransparency = 0.9, BorderSizePixel = 0, Parent = win,
+})
+corner(bg, 14)
+new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Window), Rotation = 125, Parent = bg })
+
+-- แถบสีไล่เฉดด้านบน
+local topBar = new("Frame", {
+	Position = UDim2.new(0, 16, 0, 0), Size = UDim2.new(1, -32, 0, 3), BackgroundColor3 = WHITE, BorderSizePixel = 0,
+	ZIndex = 3, Parent = win,
+})
+corner(topBar, 2)
+new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Accent), Parent = topBar })
+local topGlow = new("Frame", {
+	Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = WHITE, BackgroundTransparency = 0.88, BorderSizePixel = 0, Parent = win,
+})
+new("UIGradient", {
+	Color = ColorSequence.new(C.Primary, C.Accent), Rotation = 90,
+	Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.55), NumberSequenceKeypoint.new(1, 1) }),
+	Parent = topGlow,
+})
+
+-- header
+local header = new("Frame", { Size = UDim2.new(1, 0, 0, HEAD_H), BackgroundTransparency = 1, Parent = win })
+-- ไอคอนโลโก้ (รูปจาก ArMON HUB) ถ้ารูปโหลดไม่ขึ้นจะแสดงตัว "C" แทน
+local LOGO_ID = "rbxassetid://87840957911768"
+local function showLogoWhenLoaded(img, fallbackLabel)
+	task.spawn(function()
+		pcall(function()
+			game:GetService("ContentProvider"):PreloadAsync({ img })
+		end)
+		if img.Parent and img.IsLoaded then
+			img.ImageTransparency = 0
+			fallbackLabel.Text = ""
+		end
+	end)
+end
+
+local logo = new("Frame", {
+	Position = UDim2.new(0, 10, 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), Size = UDim2.fromOffset(28, 28),
+	BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = header,
+})
+corner(logo, 8)
+stroke(logo, WHITE, 1, 0.65)
+new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Accent), Rotation = 45, Parent = logo })
+local logoText = new("TextLabel", {
+	Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "C", Font = Enum.Font.GothamBold,
+	TextSize = 14, TextColor3 = WHITE, Parent = logo,
+})
+local logoImg = new("ImageLabel", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, -6, 1, -6),
+	BackgroundTransparency = 1, Image = LOGO_ID, ImageTransparency = 1, ScaleType = Enum.ScaleType.Fit, Parent = logo,
+})
+showLogoWhenLoaded(logoImg, logoText)
+new("TextLabel", {
+	Position = UDim2.new(0, 46, 0, 4), Size = UDim2.new(1, -110, 0, 17), BackgroundTransparency = 1,
+	Text = "CAMHUB", Font = Enum.Font.GothamBold, TextSize = 15, TextColor3 = C.Text,
+	TextXAlignment = Enum.TextXAlignment.Left, Parent = header,
+})
+new("TextLabel", {
+	Position = UDim2.new(0, 47, 0, 21), Size = UDim2.new(1, -110, 0, 11), BackgroundTransparency = 1,
+	Text = "เล็ง  •  ESP  •  วิ่ง  •  เก็บของ", Font = Enum.Font.Gotham, TextSize = 9, TextColor3 = C.Sub,
+	TextXAlignment = Enum.TextXAlignment.Left, Parent = header,
+})
+local sep = new("Frame", {
+	Position = UDim2.new(0, 10, 0, HEAD_H), Size = UDim2.new(1, -20, 0, 1), BackgroundColor3 = WHITE,
+	BorderSizePixel = 0, Parent = win,
+})
+new("UIGradient", {
+	Color = ColorSequence.new(C.Primary, C.Accent),
+	Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.1), NumberSequenceKeypoint.new(1, 0.85) }),
+	Parent = sep,
+})
+
+local function headerButton(glyph, fromRight)
+	local b = new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -fromRight, 0.5, 0), Size = UDim2.fromOffset(22, 22),
+		BackgroundColor3 = C.Surface, BorderSizePixel = 0, AutoButtonColor = false, Text = glyph,
+		Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = C.Sub, Parent = header,
+	})
+	corner(b, 7)
+	bind(b.MouseEnter, function() tween(b, 0.12, { BackgroundColor3 = C.Hover, TextColor3 = C.Text }) end)
+	bind(b.MouseLeave, function() tween(b, 0.12, { BackgroundColor3 = C.Surface, TextColor3 = C.Sub }) end)
+	return b
+end
+local closeBtn = headerButton("×", 10)
+local miniBtn = headerButton("–", 36)
+
+local body = new("Frame", {
+	Position = UDim2.new(0, 0, 0, HEAD_H + 2), Size = UDim2.new(1, 0, 1, -(HEAD_H + 2)), BackgroundTransparency = 1, Parent = win,
+})
+
+-- แท็บแบบแถบล่าง (bottom bar) + เส้นไฟเลื่อนด้านบนแท็บที่เลือก
+local TAB_COUNT = 3
+local TAB_H = 34
+local tabHolder = new("Frame", {
+	AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 10, 1, -8), Size = UDim2.new(1, -20, 0, TAB_H),
+	BackgroundColor3 = C.Surface, BorderSizePixel = 0, ZIndex = 2, Parent = body,
+})
+corner(tabHolder, 11)
+stroke(tabHolder, BORDER, 1, 0.35)
+local tabInner = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 2, Parent = tabHolder })
+
+-- ไฟเรืองใต้แท็บที่เลือก
+local tint = new("Frame", {
+	Size = UDim2.new(1 / TAB_COUNT, -8, 1, -8), Position = UDim2.new(0, 4, 0, 4), BackgroundColor3 = WHITE,
+	BackgroundTransparency = 0.82, BorderSizePixel = 0, ZIndex = 2, Parent = tabInner,
+})
+corner(tint, 8)
+new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Accent), Rotation = 90, Parent = tint })
+-- เส้นไฟด้านบน
+local indicator = new("Frame", {
+	Size = UDim2.new(1 / TAB_COUNT, -28, 0, 3), Position = UDim2.new(0, 14, 0, 0), BackgroundColor3 = WHITE,
+	BorderSizePixel = 0, ZIndex = 3, Parent = tabInner,
+})
+corner(indicator, 2)
+new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Accent), Rotation = 0, Parent = indicator })
+
+local pages, tabs, tabIndex = {}, {}, {}
+local function selectTab(name)
+	for n, p in pairs(pages) do
+		p.Visible = (n == name)
+		tween(tabs[n], 0.15, { TextColor3 = (n == name) and WHITE or C.Sub })
+	end
+	local idx = tabIndex[name] - 1
+	tween(indicator, 0.22, { Position = UDim2.new(idx / TAB_COUNT, 14, 0, 0) })
+	tween(tint, 0.22, { Position = UDim2.new(idx / TAB_COUNT, 4, 0, 4) })
+end
+local function newPage(name, index)
+	local tb = new("TextButton", {
+		Position = UDim2.new((index - 1) / TAB_COUNT, 0, 0, 0), Size = UDim2.new(1 / TAB_COUNT, 0, 1, 0),
+		BackgroundTransparency = 1, AutoButtonColor = false, Text = name, Font = Enum.Font.GothamBold,
+		TextSize = 12, TextColor3 = C.Sub, ZIndex = 4, Parent = tabInner,
+	})
+	local pg = new("ScrollingFrame", {
+		Position = UDim2.new(0, 10, 0, 6), Size = UDim2.new(1, -20, 1, -(TAB_H + 20)), BackgroundTransparency = 1,
+		BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = C.Primary, CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false, Parent = body,
+	})
+	new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder, Parent = pg })
+	pages[name], tabs[name], tabIndex[name] = pg, tb, index
+	tb.Activated:Connect(function()
+		selectTab(name)
+	end)
+	return pg
+end
+local aimPage = newPage("เล็ง", 1)
+local espPage = newPage("ESP", 2)
+local movePage = newPage("วิ่ง", 3)
+
+-- rows
+local orderN = 0
+local function nextOrder()
+	orderN = orderN + 1
+	return orderN
+end
+local function Section(page, text)
+	local f = new("Frame", { Size = UDim2.new(1, -6, 0, 16), LayoutOrder = nextOrder(), BackgroundTransparency = 1, Parent = page })
+	local tick = new("Frame", {
+		Position = UDim2.new(0, 2, 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), Size = UDim2.fromOffset(3, 10),
+		BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = f,
+	})
+	corner(tick, 2)
+	new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Accent), Rotation = 90, Parent = tick })
+	new("TextLabel", {
+		Position = UDim2.new(0, 11, 0, 0), Size = UDim2.new(1, -11, 1, 0), BackgroundTransparency = 1,
+		Text = string.upper(text), Font = Enum.Font.GothamBold, TextSize = 9, TextColor3 = C.Accent,
+		TextXAlignment = Enum.TextXAlignment.Left, Parent = f,
+	})
+end
+local function row(page, h)
+	local f = new("Frame", { Size = UDim2.new(1, -6, 0, h), LayoutOrder = nextOrder(), BackgroundColor3 = C.Surface, BorderSizePixel = 0, Parent = page })
+	corner(f, 9)
+	stroke(f, BORDER, 1, 0.45)
+	bind(f.MouseEnter, function() tween(f, 0.12, { BackgroundColor3 = C.Hover }) end)
+	bind(f.MouseLeave, function() tween(f, 0.12, { BackgroundColor3 = C.Surface }) end)
+	return f
+end
+local function rowLabel(f, text, y, h)
+	return new("TextLabel", {
+		Position = UDim2.new(0, 11, 0, y), Size = UDim2.new(1, -70, 0, h), BackgroundTransparency = 1, Text = text,
+		Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = C.Text, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, Parent = f,
+	})
+end
+
+local function Toggle(page, text, key)
+	local f = row(page, 30)
+	rowLabel(f, text, 0, 30)
+	local sw = new("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -9, 0.5, 0), Size = UDim2.fromOffset(34, 18),
+		BackgroundColor3 = S[key] and WHITE or C.Off, BorderSizePixel = 0, Parent = f,
+	})
+	corner(sw, 9)
+	local grad = new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Accent), Enabled = S[key], Parent = sw })
+	local knob = new("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5), Position = S[key] and UDim2.new(1, -16, 0.5, 0) or UDim2.new(0, 2, 0.5, 0),
+		Size = UDim2.fromOffset(14, 14), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = sw,
+	})
+	corner(knob, 7)
+	local btn = new("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", Parent = f })
+	btn.Activated:Connect(function()
+		S[key] = not S[key]
+		grad.Enabled = S[key]
+		tween(sw, 0.15, { BackgroundColor3 = S[key] and WHITE or C.Off })
+		tween(knob, 0.15, { Position = S[key] and UDim2.new(1, -16, 0.5, 0) or UDim2.new(0, 2, 0.5, 0) })
+	end)
+end
+
+local function Slider(page, text, key, min, max, step, suffix)
+	local f = row(page, 42)
+	rowLabel(f, text, 5, 16)
+	local chip = new("Frame", {
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -9, 0, 5), Size = UDim2.fromOffset(60, 17),
+		BackgroundColor3 = C.Window, BorderSizePixel = 0, Parent = f,
+	})
+	corner(chip, 6)
+	local valL = new("TextLabel", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 10,
+		TextColor3 = C.Accent, Parent = chip,
+	})
+	local bar = new("Frame", {
+		Position = UDim2.new(0, 11, 0, 30), Size = UDim2.new(1, -22, 0, 6), BackgroundColor3 = C.Off, BorderSizePixel = 0, Parent = f,
+	})
+	corner(bar, 3)
+	local fill = new("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = bar })
+	corner(fill, 3)
+	new("UIGradient", { Color = ColorSequence.new(C.Primary, C.Accent), Parent = fill })
+	local knob = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(12, 12),
+		BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = bar,
+	})
+	corner(knob, 6)
+	stroke(knob, C.Primary, 1.5, 0)
+	local function render()
+		local a = math.clamp((S[key] - min) / (max - min), 0, 1)
+		fill.Size = UDim2.fromScale(a, 1)
+		knob.Position = UDim2.fromScale(a, 0.5)
+		valL.Text = tostring(S[key]) .. (suffix or "")
+	end
+	render()
+	local dragging = false
+	local function setFromX(x)
+		local a = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+		S[key] = math.floor((min + (max - min) * a) / step + 0.5) * step
+		render()
+	end
+	local hit = new("TextButton", {
+		Position = UDim2.new(0, 0, 0, 22), Size = UDim2.new(1, 0, 1, -22), BackgroundTransparency = 1, Text = "", Parent = f,
+	})
+	bind(hit.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			page.ScrollingEnabled = false
+			setFromX(input.Position.X)
+		end
+	end)
+	bind(UIS.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			setFromX(input.Position.X)
+		end
+	end)
+	bind(UIS.InputEnded, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			page.ScrollingEnabled = true
+		end
+	end)
+end
+
+local LABEL = { Head = "หัว", Neck = "คอ", Body = "ตัว", Bottom = "ล่าง", Center = "กลาง", Top = "บน" }
+local function lbl(v) return LABEL[v] or v end
+local function Cycle(page, text, key, options)
+	local f = row(page, 30)
+	rowLabel(f, text, 0, 30)
+	local b = new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -9, 0.5, 0), Size = UDim2.fromOffset(84, 20),
+		BackgroundColor3 = C.Window, BorderSizePixel = 0, AutoButtonColor = false, Text = lbl(S[key]) .. "  ›",
+		Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = C.Accent, Parent = f,
+	})
+	corner(b, 7)
+	stroke(b, C.Primary, 1, 0.6)
+	b.Activated:Connect(function()
+		local idx = table.find(options, S[key]) or 0
+		S[key] = options[idx % #options + 1]
+		b.Text = lbl(S[key]) .. "  ›"
+	end)
+	return function(v)
+		S[key] = v
+		b.Text = lbl(v) .. "  ›"
+	end
+end
+
+-- Aim tab
+do
+	local f = row(aimPage, 44)
+	statusLabel = new("TextLabel", {
+		Position = UDim2.new(0, 8, 0, 3), Size = UDim2.new(1, -16, 1, -6), BackgroundTransparency = 1,
+		Text = "สถานะ: -", Font = Enum.Font.Gotham, TextSize = 10, TextColor3 = C.Accent, TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center, Parent = f,
+	})
+end
+Section(aimPage, "ล็อคเป้า")
+local PARTS = { "Head", "Neck", "Body" }
+local function nextPart()
+	return PARTS[(table.find(PARTS, S.Part) or 0) % #PARTS + 1]
+end
+local setPart = Cycle(aimPage, "ล็อคที่", "Part", { "Head", "Neck", "Body" })
+Toggle(aimPage, "เปิดล็อคเป้า", "Aim")
+Toggle(aimPage, "กดค้างคลิกขวาถึงล็อค", "HoldKey")
+Toggle(aimPage, "ล็อคซอมบี้ / บอส", "AimNPC")
+Section(aimPage, "ตัวกรอง")
+Toggle(aimPage, "เช็กทีม", "TeamCheck")
+Toggle(aimPage, "เช็กกำแพง", "WallCheck")
+Section(aimPage, "วงกลมและความเร็ว")
+Toggle(aimPage, "แสดงวงกลม FOV", "ShowFOV")
+Slider(aimPage, "FOV", "FOV", 40, 400, 5, " px")
+Slider(aimPage, "ความเร็วล็อค", "Speed", 5, 100, 1, " %")
+Toggle(aimPage, "หันจอได้ปกติ (ไม่ดูดตอนหมุน)", "FreeLook")
+Toggle(aimPage, "กดยิงถึงล็อค (คลิกซ้าย)", "FireLock")
+
+-- ESP tab
+Section(espPage, "เป้าหมาย")
+Toggle(espPage, "ESP ผู้เล่น", "ESP")
+Toggle(espPage, "ESP บอส", "Boss")
+Toggle(espPage, "ESP ซอมบี้", "NPC")
+Section(espPage, "รูปแบบ")
+Toggle(espPage, "กรอบ", "Boxes")
+Toggle(espPage, "เส้นนำทาง", "Tracers")
+Cycle(espPage, "เส้นเริ่มจาก", "TracerFrom", { "Bottom", "Center", "Top" })
+Toggle(espPage, "เรืองแสงตัว", "เรืองแสงตัว")
+Toggle(espPage, "ชื่อ", "Names")
+Toggle(espPage, "เลือด", "เลือด")
+Toggle(espPage, "ระยะทาง", "ระยะทาง")
+Toggle(espPage, "แสดงเพื่อนร่วมทีม", "ShowTeam")
+Section(espPage, "ระยะ")
+Slider(espPage, "ระยะผู้เล่น", "MaxDist", 200, 3000, 50, " ม.")
+Slider(espPage, "ระยะซอมบี้", "NPCDist", 100, 2000, 50, " ม.")
+Slider(espPage, "บอสถ้าเลือด ≥", "BossHP", 200, 50000, 100, "")
+
+-- Move tab
+Section(movePage, "ความเร็ว")
+Toggle(movePage, "วิ่งเร็ว", "Run")
+Cycle(movePage, "โหมด", "RunMode", { "WalkSpeed", "CFrame" })
+Slider(movePage, "ความเร็ววิ่ง", "RunSpeed", 16, 150, 1, "")
+Section(movePage, "เก็บของ")
+Toggle(movePage, "เก็บทันที (ไม่ต้องกดค้าง)", "FastPickup")
+Toggle(movePage, "เก็บของใกล้ๆ อัตโนมัติ", "AutoPickup")
+Slider(movePage, "ระยะเก็บ", "PickRange", 5, 30, 1, " หน่วย")
+
+selectTab("เล็ง")
+
+-- toast เล็กๆ ด้านบนจอ
+local toastL = new("TextLabel", {
+	AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 14), Size = UDim2.fromOffset(150, 24),
+	BackgroundColor3 = C.Window, BackgroundTransparency = 1, TextTransparency = 1, Text = "",
+	Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = C.Text, ZIndex = 5, Parent = gui,
+})
+corner(toastL, 12)
+local toastStroke = stroke(toastL, C.Primary, 1.2, 1)
+local toastToken = 0
+local function toast(msg)
+	toastToken = toastToken + 1
+	local mine = toastToken
+	toastL.Text = msg
+	tween(toastL, 0.15, { BackgroundTransparency = 0.05, TextTransparency = 0 })
+	tween(toastStroke, 0.15, { Transparency = 0.2 })
+	task.delay(1.3, function()
+		if toastToken == mine then
+			tween(toastL, 0.3, { BackgroundTransparency = 1, TextTransparency = 1 })
+			tween(toastStroke, 0.3, { Transparency = 1 })
+		end
+	end)
+end
+
+-- เปิด/ปิดหน้าต่างพร้อมแอนิเมชัน
+local floatStroke
+local function setVisible(v)
+	if v then
+		winScale.Scale = 0.9
+		win.Visible = true
+		tween(winScale, 0.18, { Scale = 1 })
+	else
+		win.Visible = false
+	end
+	if floatStroke then
+		tween(floatStroke, 0.2, { Transparency = v and 0.15 or 0.6 })
+	end
+end
+
+-- ลากหน้าต่าง
+do
+	local dragging, dragStart, startPos = false, nil, nil
+	bind(header.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, input.Position, win.Position
+		end
+	end)
+	bind(UIS.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	bind(UIS.InputEnded, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+-- ย่อ / ปิด
+local minimized = false
+miniBtn.Activated:Connect(function()
+	minimized = not minimized
+	body.Visible = not minimized
+	tween(win, 0.18, { Size = UDim2.fromOffset(WIN_W, minimized and (HEAD_H + 1) or WIN_H) })
+end)
+closeBtn.Activated:Connect(function()
+	setVisible(false)
+end)
+
+-- ปุ่มเปิด/ปิดเมนู แบบแคปซูลนาฬิกา (ไอคอน + เวลา + ช่วงของวัน) ล็อคตำแหน่งบนสุดตรงกลางจอ กดเพื่อเปิด-ปิด
+-- ฟังก์ชันทั้งหมดอยู่ในเมนู
+local floatBtn = new("Frame", {
+	Name = "CAMHUBToggleButton", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8),
+	Size = UDim2.fromOffset(152, 50), BackgroundColor3 = C.Window, BackgroundTransparency = 0.12, BorderSizePixel = 0,
+	Active = true, Parent = gui,
+})
+corner(floatBtn, 25)
+floatStroke = stroke(floatBtn, WHITE, 1.5, 0.15)
+new("UIGradient", {
+	Color = ColorSequence.new(C.Primary, C.Accent), Rotation = 30, Parent = floatStroke,
+})
+local FLOAT_S = 0.7 -- ขนาดแคปซูล (1 = ใหญ่เดิม / 0.6 เล็กมาก)
+local floatScale = new("UIScale", { Scale = FLOAT_S, Parent = floatBtn })
+local floatIcon = new("TextLabel", {
+	AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 12, 0.5, 0), Size = UDim2.fromOffset(34, 34),
+	BackgroundTransparency = 1, Text = "⛅", Font = Enum.Font.GothamBold, TextSize = 28, TextColor3 = WHITE,
+	Parent = floatBtn,
+})
+local floatTime = new("TextLabel", {
+	Position = UDim2.new(0, 52, 0, 5), Size = UDim2.new(1, -60, 0, 26), BackgroundTransparency = 1, Text = "--:--",
+	Font = Enum.Font.GothamBold, TextSize = 23, TextColor3 = WHITE, TextXAlignment = Enum.TextXAlignment.Left,
+	Parent = floatBtn,
+})
+local floatSub = new("TextLabel", {
+	Position = UDim2.new(0, 53, 0, 31), Size = UDim2.new(1, -60, 0, 13), BackgroundTransparency = 1, Text = "",
+	Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = C.Sub, TextXAlignment = Enum.TextXAlignment.Left,
+	Parent = floatBtn,
+})
+
+-- ช่วงของวัน -> ไอคอน + คำไทย (ใช้เวลาของเครื่อง)
+local function dayPeriod(h)
+	if h >= 5 and h < 10 then
+		return "🌅", "เช้า"
+	elseif h >= 10 and h < 12 then
+		return "☀️", "สาย"
+	elseif h == 12 then
+		return "☀️", "เที่ยง"
+	elseif h >= 13 and h < 16 then
+		return "⛅", "บ่าย"
+	elseif h >= 16 and h < 19 then
+		return "🌇", "เย็น"
+	elseif h >= 19 and h < 22 then
+		return "🌙", "ค่ำ"
+	end
+	return "🌙", "ดึก"
+end
+task.spawn(function()
+	while floatBtn.Parent do
+		local t = os.date("*t")
+		local icon, period = dayPeriod(t.hour)
+		floatTime.Text = string.format("%02d:%02d", t.hour, t.min)
+		floatIcon.Text = icon
+		floatSub.Text = period
+		task.wait(1)
+	end
+end)
+
+do
+	local function isPointer(input)
+		return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+	end
+	local function isMove(input)
+		return input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
+	end
+	local pressing, moved, startPos, startInput = false, false, nil, nil
+	bind(floatBtn.InputBegan, function(input)
+		if isPointer(input) then
+			pressing, moved = true, false
+			startPos, startInput = floatBtn.Position, input.Position
+			tween(floatScale, 0.1, { Scale = FLOAT_S * 0.92 })
+		end
+	end)
+	bind(UIS.InputChanged, function(input)
+		if pressing and isMove(input) then
+			local d = input.Position - startInput
+			if d.Magnitude > 6 then
+				moved = true
+			end
+		end
+	end)
+	bind(UIS.InputEnded, function(input)
+		if pressing and isPointer(input) then
+			pressing = false
+			tween(floatScale, 0.1, { Scale = FLOAT_S })
+			if not moved then
+				setVisible(not win.Visible)
+			end
+		end
+	end)
+end
+
+-- คีย์ลัด
+bind(UIS.InputBegan, function(input, gp)
+	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		holding = true
+	elseif input.UserInputType == Enum.UserInputType.MouseButton1 and not gp then
+		firing = true
+	elseif input.KeyCode == Enum.KeyCode.RightControl and not gp then
+		setVisible(not win.Visible)
+	elseif input.KeyCode == Enum.KeyCode.V and not gp then
+		setPart(nextPart())
+		toast("ล็อค: " .. lbl(S.Part))
+	end
+end)
+bind(UIS.InputEnded, function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton2 then
+		holding = false
+	elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+		firing = false
+	end
+end)
+
+------------------------------------------------------------------ unload
+env.__CAMHUB = function()
+	for _, c in ipairs(conns) do
+		pcall(function() c:Disconnect() end)
+	end
+	pcall(function() RunService:UnbindFromRenderStep("CamAimLock") end)
+	-- คืนค่าความเร็วเดิม
+	local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+	if hum and origWS[hum] then
+		pcall(function() hum.WalkSpeed = origWS[hum] end)
+	end
+	for pp, orig in pairs(prompts) do
+		pcall(function() pp.HoldDuration = orig end)
+	end
+	pcall(function() gui:Destroy() end)
+	pcall(function() espFolder:Destroy() end)
+	env.__CAMHUB = nil
+end
